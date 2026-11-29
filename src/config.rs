@@ -129,7 +129,7 @@ const fn default_keep_alive_interval() -> Duration {
 }
 
 const fn default_session_message_timeout() -> Duration {
-    Duration::from_secs(1)
+    Duration::from_secs(5)
 }
 
 const fn default_channel_creation_timeout() -> Duration {

@@ -148,9 +148,10 @@ impl Relayer {
         mut other: RelayerSessionShared,
         is_host: bool,
     ) {
-        let mut stream = stream.max_frame_size(self.config.max_frame_size)
-            .aggregate_continuations();
-        let mut last_pong_received = Instant::now();
+        let mut stream = stream
+            .max_frame_size(self.config.max_frame_size)
+            .aggregate_continuations()
+            .max_continuation_size(self.config.max_frame_size);
         let mut ping_interval = interval(self.config.keep_alive_interval);
 
         let (sender, mut receiver) = mpsc::channel(1);
@@ -159,6 +160,7 @@ impl Relayer {
 
         // main loop for handling the session, we break it when the session is closed or when we receive an error while sending or receiving a message
         'main: loop {
+            let mut last_pong_received = Instant::now();
             let exit_reason = loop {
                 select! {
                     biased;
@@ -171,7 +173,7 @@ impl Relayer {
                         };
                     },
                     _ = ping_interval.tick() => {
-                        if last_pong_received.elapsed() > self.config.keep_alive_interval {
+                        if last_pong_received.elapsed() > self.config.keep_alive_interval * 2 {
                             debug!("session #{} didn't respond in time from our ping", session.id());
                             break ExitReason::Host;
                         }
