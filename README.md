@@ -45,3 +45,10 @@ cargo run --release
 ```
 
 Also see `--help` for all the available configurations.
+
+Frame sizes accept a whole byte count or a whole number with a unit such as `KiB` or `MB`.
+Timeouts and intervals accept durations such as `500ms`, `15s`, or `2m`.
+
+```bash
+cargo run --release -- --max-frame-size 256KiB --session-message-timeout 500ms
+```

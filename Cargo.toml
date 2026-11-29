@@ -19,5 +19,6 @@ actix-ws = "0.3.0"
 actix-rt = "2.10.0"
 log = "0.4.27"
 clap = { version = "4.5.40", features = ["string"] }
+human_bytes = "0.4.3"
 humantime = "2.2.0"
 humantime-serde = "1.1.1"

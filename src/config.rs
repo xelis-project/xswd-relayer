@@ -1,8 +1,9 @@
 use std::time::Duration;
 
 use clap::Parser;
-use humantime::parse_duration;
-use serde::{Deserialize, Serialize};
+use human_bytes::human_bytes;
+use humantime::{format_duration, parse_duration};
+use serde::{Deserialize, Deserializer, Serialize, de};
 use xelis_common::prompt::{default_logs_datetime_format, LogLevel, ModuleConfig};
 
 // Functions helpers for serde default values
@@ -78,7 +79,49 @@ pub struct LogConfig {
 }
 
 const fn default_max_frame_size() -> usize {
-    64 * 1024
+    128 * 1024
+}
+
+fn parse_frame_size(value: &str) -> Result<usize, &'static str> {
+    let value = value.trim();
+    let unit_start = value
+        .find(|c: char| c.is_ascii_alphabetic())
+        .unwrap_or(value.len());
+    let (amount, unit) = value.split_at(unit_start);
+    let multiplier = match unit.to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "kb" => 1_000,
+        "mb" => 1_000_000,
+        "gb" => 1_000_000_000,
+        "kib" => 1 << 10,
+        "mib" => 1 << 20,
+        "gib" => 1 << 30,
+        _ => return Err("expected B, KB, MB, GB, KiB, MiB, or GiB"),
+    };
+
+    amount
+        .trim_end()
+        .parse::<usize>()
+        .map_err(|_| "expected a non-negative whole number of bytes or units")?
+        .checked_mul(multiplier)
+        .ok_or("frame size is too large")
+}
+
+fn deserialize_frame_size<'de, D>(deserializer: D) -> Result<usize, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum FrameSize {
+        Bytes(usize),
+        WithUnit(String),
+    }
+
+    match FrameSize::deserialize(deserializer)? {
+        FrameSize::Bytes(bytes) => Ok(bytes),
+        FrameSize::WithUnit(size) => parse_frame_size(&size).map_err(de::Error::custom),
+    }
 }
 
 const fn default_keep_alive_interval() -> Duration {
@@ -103,28 +146,28 @@ fn default_bind_address() -> String {
 
 #[derive(Debug, Clone, Parser, Serialize, Deserialize)]
 pub struct RelayerConfig {
-    /// Sets the maximum permitted size for received WebSocket frames, in bytes.
-    #[arg(long, default_value_t = default_max_frame_size())]
-    #[serde(default = "default_max_frame_size")]
+    /// Maximum size of received WebSocket frames (e.g. 131072, 128KiB, or 1MB).
+    #[arg(long, value_parser = parse_frame_size, default_value = human_bytes(default_max_frame_size() as f64))]
+    #[serde(default = "default_max_frame_size", deserialize_with = "deserialize_frame_size")]
     pub max_frame_size: usize,
     /// Interval at which keep-alive ping messages are sent over the WebSocket connection.
     /// If set, the server will periodically send pings to ensure the connection is still alive.
-    #[arg(long, value_parser = parse_duration, default_value = format!("{:?}", default_keep_alive_interval()))]
+    #[arg(long, value_parser = parse_duration, default_value = format_duration(default_keep_alive_interval()).to_string())]
     #[serde(with = "humantime_serde", default = "default_keep_alive_interval")]
     pub keep_alive_interval: Duration,
     /// Maximum duration allowed to send a message to a session before timing out.
     /// If a WebSocket message cannot be delivered within this time, the connection will be terminated.
-    #[arg(long, value_parser = parse_duration, default_value = format!("{:?}", default_session_message_timeout()))]
+    #[arg(long, value_parser = parse_duration, default_value = format_duration(default_session_message_timeout()).to_string())]
     #[serde(with = "humantime_serde", default = "default_session_message_timeout")]
     pub session_message_timeout: Duration,
     /// Maximum duration before timeout for waiting on the peer to join once a channel has been created.
     /// If no peer is connecting to the channel, the channel is expired and the host connection is closed.
-    #[arg(long, value_parser = parse_duration, default_value = format!("{:?}", default_channel_creation_timeout()))]
+    #[arg(long, value_parser = parse_duration, default_value = format_duration(default_channel_creation_timeout()).to_string())]
     #[serde(with = "humantime_serde", default = "default_channel_creation_timeout")]
     pub channel_creation_timeout: Duration,
     /// Maximum duration to wait for a disconnected peer to reconnect before closing the channel.
     /// If a peer disconnects, messages are paused and the system waits for reconnection within this timeout.
-    #[arg(long, value_parser = parse_duration, default_value = format!("{:?}", default_disconnection_timeout()))]
+    #[arg(long, value_parser = parse_duration, default_value = format_duration(default_disconnection_timeout()).to_string())]
     #[serde(with = "humantime_serde", default = "default_disconnection_timeout")]
     pub disconnection_timeout: Duration,
     /// IP:Port address to use for listening connections
@@ -141,4 +184,43 @@ pub struct Config {
     /// Relayer configuration
     #[structopt(flatten)]
     pub relayer: RelayerConfig,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_and_serde_accept_frame_sizes_and_durations() {
+        for size in ["262144", "256KiB", "256 KiB"] {
+            let cli = Config::try_parse_from([
+                "xswd-relayer",
+                "--max-frame-size",
+                size,
+                "--session-message-timeout",
+                "500ms",
+            ])
+            .unwrap();
+            assert_eq!(cli.relayer.max_frame_size, 262144);
+            assert_eq!(cli.relayer.session_message_timeout, Duration::from_millis(500));
+        }
+
+        for size in [serde_json::json!(262144), serde_json::json!("256 KiB")] {
+            let config: RelayerConfig = serde_json::from_value(serde_json::json!({
+                "max_frame_size": size,
+                "session_message_timeout": "500ms"
+            }))
+            .unwrap();
+            assert_eq!(config.max_frame_size, 262144);
+            assert_eq!(config.session_message_timeout, Duration::from_millis(500));
+            assert_eq!(serde_json::to_value(config).unwrap()["max_frame_size"], 262144);
+        }
+    }
+
+    #[test]
+    fn cli_default_is_exact_and_out_of_range_sizes_are_rejected() {
+        let config = Config::try_parse_from(["xswd-relayer"]).unwrap();
+        assert_eq!(config.relayer.max_frame_size, default_max_frame_size());
+        assert!(parse_frame_size(&format!("{} KiB", usize::MAX)).is_err());
+    }
 }
